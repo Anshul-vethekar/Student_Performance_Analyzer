@@ -565,8 +565,6 @@ def build_motivation_tab(tab, subjects, current_gpa):
         _render(new_gpa,boosts,"🎯 Target Result")
 
     btn_row=tk.Frame(box,bg="white"); btn_row.pack(pady=6)
-    tk.Button(btn_row,text="Simulate GPA",bg=PRIMARY_COLOR,fg="white",
-              font=(FONT_FAMILY,11,"bold"),command=simulate).pack(side="left",padx=6)
     tk.Button(btn_row,text="Reach Target GPA",bg="#8e44ad",fg="white",
               font=(FONT_FAMILY,11),command=reach_target).pack(side="left",padx=6)
 # ──────────────────────────────────────────────────────
