@@ -1,52 +1,58 @@
-# gui/gui.py
+# gui/gui.py (fully rewritten to ensure all tabs populate)
 import tkinter as tk
-import os, re, tempfile, shutil, random, json
+import os, re, tempfile, shutil, random, json, pathlib, sys
 from tkinter import ttk, messagebox, filedialog
 from PIL import Image, ImageTk, ImageDraw, ImageFilter
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-from db.db import (register_user, check_login, save_result, fetch_results, create_tables)
+# ─── Internal modules ───────────────────────────────────────────────────
+from db.db import (
+    register_user, check_login, save_result, fetch_results, create_tables
+)
 from core.pdf_csv_reader import convert_pdf_to_xlsx, parse_xlsx_to_subjects
 from core.analyzer import calculate_gpa_and_grades
-from core.planner import (generate_weekly_plan, load_saved_plan, notify_pending_tasks)
-from core.career import recommend_careers, SUBJECT_SKILLS
+from core.planner  import generate_weekly_plan, load_saved_plan, notify_pending_tasks
+from core.career   import recommend_careers, SUBJECT_SKILLS
 from core.score_booster import simulate_gpa_with_boost
 from utils.chart_generator import make_composite
-from utils.helpers import open_file
+from utils.helpers  import open_file
 from utils.security import send_otp, math_captcha
-from config.constants import APP_TITLE, BACKGROUND_COLOR, PRIMARY_COLOR, FONT_FAMILY, grade_from_gpa, OPENAI_API_KEY
-
+from config.constants import (
+    APP_TITLE, BACKGROUND_COLOR, PRIMARY_COLOR, FONT_FAMILY,
+    grade_from_gpa, OPENAI_API_KEY
+)
 import openai; openai.api_key = OPENAI_API_KEY
+
 IMG_DIR = "assets/images"; os.makedirs(IMG_DIR, exist_ok=True)
 
-_slug = lambda t: re.sub(r'[^a-z0-9]', '', t.lower())
+_slug  = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
 _clear = lambda w: [c.destroy() for c in w.winfo_children()]
 
-# Color Palette
-PRIMARY_COLOR = "#3E8EDE"
-ACCENT_COLOR = "#D0E7FF"
-BACKGROUND_COLOR = "#ffffff"
-TEXT_COLOR = "#333333"
-BUTTON_HOVER = "#2C6BC8"
-FONT_FAMILY = "Segoe UI"
+# ─── Palette ────────────────────────────────────────────────────────────
+PRIMARY_COLOR   = "#3E8EDE"
+ACCENT_COLOR    = "#D0E7FF"
+BACKGROUND_COLOR= "#ffffff"
+TEXT_COLOR      = "#333333"
+BUTTON_HOVER    = "#2C6BC8"
+FONT_FAMILY     = "Segoe UI"
 
-def wrap_label(text, width=15):
-    return '\n'.join(text[i:i + width] for i in range(0, len(text), width))
+# ─── Simple session helper ──────────────────────────────────────────────
+CURRENT_SESSION = {"user_id": None, "username": None}
 
-# ───────────────── Last‑file persistence ────────────────
-import json, pathlib, sys
+def set_current_user(db_row):
+    CURRENT_SESSION.update(user_id=db_row[0], username=db_row[1])
 
+# ─── Last‑file persistence ─────────────────────────────────────────────
 _LAST_FILE = pathlib.Path("last_result.json")
 
 def _remember_last_file(xlsx_path: str):
-    """Dump path to disk so the app can reopen it next run."""
     try:
         _LAST_FILE.write_text(json.dumps({"xlsx": xlsx_path}))
     except Exception as e:
         print("⚠ could not remember last file:", e, file=sys.stderr)
 
-def _get_last_file() -> str | None:
+def _get_last_file():
     try:
         if _LAST_FILE.exists():
             data = json.loads(_LAST_FILE.read_text())
@@ -55,17 +61,18 @@ def _get_last_file() -> str | None:
     except Exception:
         pass
     return None
-# ─────────────────────────────────────────────────────────
 
+# ─── Auth utilities ────────────────────────────────────────────────────
 
+def is_valid_password(pw: str) -> bool:
+    return (
+        len(pw) >= 8 and
+        re.search(r"[A-Za-z]", pw) and
+        re.search(r"[0-9]", pw) and
+        re.search(r"[^A-Za-z0-9]", pw)
+    )
 
-
-def is_valid_password(password):
-    if len(password) < 8: return False
-    if not re.search(r"[A-Za-z]", password): return False
-    if not re.search(r"[0-9]", password): return False
-    if not re.search(r"[^A-Za-z0-9]", password): return False
-    return True
+### <<< PATCH
 
 def show_login_screen(root):
     _clear(root)
@@ -99,8 +106,11 @@ def show_login_screen(root):
 
     def _try_login():
         user = check_login(ent_user.get(), ent_pass.get())
-        if user: show_dashboard(root, user)
-        else: messagebox.showerror("Login Failed", "Incorrect username or password.")
+        if user:
+            set_current_user(user)
+            show_dashboard(root, user)
+        else:
+            messagebox.showerror("Login Failed", "Incorrect username or password.")
 
     btn_login = tk.Button(frame, text="Login", width=20, command=_try_login, bg="white", font=(FONT_FAMILY, 12))
     btn_login.grid(row=4, column=1, pady=12)
@@ -118,6 +128,7 @@ def show_login_screen(root):
     ]
     for line in info_lines:
         tk.Label(right_frame, text=line, font=(FONT_FAMILY, 14), bg="#EAF4FF").pack(pady=5)
+
 def show_register_screen(root):
     _clear(root)
     root.configure(bg=BACKGROUND_COLOR)
@@ -215,56 +226,39 @@ def show_register_screen(root):
         tk.Label(right_frame, text=line, font=(FONT_FAMILY, 14), bg="#EAF4FF").pack(pady=5)
 
 def show_dashboard(root, user, is_new=False):
-
     _clear(root)
     root.configure(bg=BACKGROUND_COLOR)
     root.title(APP_TITLE)
-    tmp_xlsx = os.path.join(tempfile.gettempdir(), "latest_result.xlsx")
+
+    tmp_xlsx = os.path.join(tempfile.gettempdir(), f"{user[1]}_latest_result.xlsx")
     ctx = {"pdf": "", "xlsx": tmp_xlsx}
+    state = {"subs": []}
 
     hdr = tk.Frame(root, bg=PRIMARY_COLOR, height=70)
     hdr.pack(fill="x")
-    tk.Label(hdr, text=f"Welcome, {user[1]}", fg="white", bg=PRIMARY_COLOR, font=(FONT_FAMILY, 20, "bold")).pack(side="left", padx=20)
+    tk.Label(hdr, text=f"Welcome, {user[1]}", fg="white", bg=PRIMARY_COLOR,
+             font=(FONT_FAMILY, 20, "bold")).pack(side="left", padx=20)
 
     btn_frame = tk.Frame(hdr, bg=PRIMARY_COLOR)
     btn_frame.pack(side="right", padx=10)
 
-    style = ttk.Style()
-    style.theme_create("ModernTabs", parent="alt", settings={
-    "TNotebook.Tab": {
-        "configure": {
-            "padding": [14, 8],
-            "background": "#eaf4ff",
-            "font": (FONT_FAMILY, 12, "bold"),
-            "relief": "flat"
-        },
-        "map": {
-            "background": [("selected", "#d0e7ff")],
-            "expand": [("selected", [1, 1, 1, 0])]
-        }
-       }
-       })
-    style.theme_use("ModernTabs")
-
-    style.theme_use('default')
-    style.configure('CustomNotebook.TNotebook', background=BACKGROUND_COLOR, borderwidth=0)
-    style.configure('Treeview', background='white', fieldbackground='white', borderwidth=0)
-    style.map('Treeview', background=[('selected', PRIMARY_COLOR)])
-
-
     def upload_pdf():
         f = filedialog.askopenfilename(filetypes=[("PDF", "*.pdf")])
-        if not f: return
-        xlsx = convert_pdf_to_xlsx(f)
+        if not f:
+            return
+        xlsx = convert_pdf_to_xlsx(f, user[1])
         shutil.copyfile(xlsx, tmp_xlsx)
         ctx.update(pdf=f, xlsx=xlsx)
+        _remember_last_file(xlsx)
         process_from_xlsx(xlsx)
 
     def upload_xlsx():
         f = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
-        if not f: return
+        if not f:
+            return
         shutil.copyfile(f, tmp_xlsx)
         ctx["xlsx"] = f
+        _remember_last_file(f)
         process_from_xlsx(f)
 
     def view_pdf():
@@ -279,18 +273,18 @@ def show_dashboard(root, user, is_new=False):
         else:
             messagebox.showinfo("View Excel", "Please upload a file first or log in with a valid file.")
 
-
     def logout():
         show_login_screen(root)
 
-    for text, cmd in [("Upload PDF", upload_pdf), ("Upload XLSX", upload_xlsx), ("View PDF", view_pdf), ("View Excel", view_xls), ("Logout", logout)]:
-        btn = tk.Button(btn_frame, text=text, command=cmd, bg="white", font=(FONT_FAMILY, 11), relief="raised", padx=10, pady=4)
+    for text, cmd in [("Upload PDF", upload_pdf), ("Upload XLSX", upload_xlsx),
+                      ("View PDF", view_pdf), ("View Excel", view_xls), ("Logout", logout)]:
+        btn = tk.Button(btn_frame, text=text, command=cmd, bg="white",
+                        font=(FONT_FAMILY, 11), relief="raised", padx=10, pady=4)
         btn.pack(side="left", padx=5)
         btn.bind("<Enter>", lambda e: e.widget.config(bg=BUTTON_HOVER, fg="white"))
         btn.bind("<Leave>", lambda e: e.widget.config(bg="white", fg="black"))
 
     nb = ttk.Notebook(root, style='CustomNotebook.TNotebook')
-
     nb.pack(expand=True, fill="both")
 
     dash_tab = tk.Frame(nb, bg=BACKGROUND_COLOR)
@@ -311,142 +305,95 @@ def show_dashboard(root, user, is_new=False):
 
     dash_frame = tk.Frame(dash_canvas, bg=BACKGROUND_COLOR)
     dash_canvas.create_window((0, 0), window=dash_frame, anchor="nw")
+    dash_frame.bind("<Configure>", lambda e: dash_canvas.configure(scrollregion=dash_canvas.bbox("all")))
 
-    def _configure_scroll(event):
-        dash_canvas.configure(scrollregion=dash_canvas.bbox("all"))
-
-    dash_frame.bind("<Configure>", _configure_scroll)
-
-    # ── DASHBOARD LAYOUT  ──────────────────────────────────────────────
-    #
-    #  order:  summary  →  chart  →  table(+scroll)
-    #
-
-    # 1) table (short, narrow, with its own scrollbar)
     tbl_frame = tk.Frame(dash_frame, bg=BACKGROUND_COLOR)
     tbl_frame.pack(pady=(6, 10), padx=20, anchor="center")
-
     tbl_scroll = ttk.Scrollbar(tbl_frame, orient="vertical")
-    tbl = ttk.Treeview(tbl_frame,
-                    columns=("Subject", "Grade", "GPA"),
-                    show="headings",
-                    height=6,
-                    yscrollcommand=tbl_scroll.set)
+    tbl = ttk.Treeview(tbl_frame, columns=("Subject", "Grade", "GPA"),
+                       show="headings", height=6, yscrollcommand=tbl_scroll.set)
     tbl_scroll.config(command=tbl.yview)
     tbl_scroll.pack(side="right", fill="y")
     tbl.pack(side="left")
-
-    tbl.column("Subject", width=480, anchor="w")   # adjust width to taste
-    tbl.column("Grade",   width=90,  anchor="center")
-    tbl.column("GPA",     width=90,  anchor="center")
     for col in ("Subject", "Grade", "GPA"):
         tbl.heading(col, text=col)
+    tbl.column("Subject", width=480, anchor="w")
+    tbl.column("Grade", width=90, anchor="center")
+    tbl.column("GPA", width=90, anchor="center")
 
-    tbl.bind("<Double-1>", lambda e: open_subject_modal(tbl, subs))
+    tbl.bind("<Double-1>", lambda e: open_subject_modal(tbl, state["subs"]))
 
-
-
-    
-
-    # 3) GPA / Grade headline
-    summary = tk.Label(dash_frame,
-                    font=(FONT_FAMILY, 16, "bold"),
-                    bg=BACKGROUND_COLOR)
+    summary = tk.Label(dash_frame, font=(FONT_FAMILY, 16, "bold"), bg=BACKGROUND_COLOR)
     summary.pack(pady=(10, 6))
 
-        # 2) composite‑chart container  (labels + image)
     chart_box = tk.Frame(dash_frame, bg=BACKGROUND_COLOR)
     chart_box.pack(pady=6)
-    # ──────────────────────────────────────────────────────────────────
 
     p_can = tk.Canvas(plan_tab, bg=BACKGROUND_COLOR)
     p_scr = ttk.Scrollbar(plan_tab, orient="vertical", command=p_can.yview)
-    p_frame = tk.Frame(p_can, bg=BACKGROUND_COLOR)
-    p_frame.bind("<Configure>", lambda e: p_can.configure(scrollregion=p_can.bbox("all")))
-    p_can.create_window((0, 0), window=p_frame, anchor="nw")
     p_can.configure(yscrollcommand=p_scr.set)
-    p_can.pack(side="left", fill="both", expand=True)
     p_scr.pack(side="right", fill="y")
+    p_can.pack(side="left", fill="both", expand=True)
+    p_frame = tk.Frame(p_can, bg=BACKGROUND_COLOR)
+    p_can.create_window((0, 0), window=p_frame, anchor="nw")
+    p_frame.bind("<Configure>", lambda e: p_can.configure(scrollregion=p_can.bbox("all")))
 
-        # ---------- Processing core ----------
-    def process_from_xlsx(xlsx_path: str):
-        # ── 1. Parse + grade
+    def process_from_xlsx(xlsx_path):
         subs, sem, _ = parse_xlsx_to_subjects(xlsx_path)
         subs, gpa = calculate_gpa_and_grades(subs)
-
-        # 🔧 Fix: calculate total marks before saving to DB
         for s in subs:
             s["total"] = s.get("theory", 0) + s.get("practical", 0) + s.get("sla", 0)
             s["max_total"] = s.get("theory_max", 0) + s.get("practical_max", 0) + s.get("sla_max", 0)
         save_result(user[0], subs, sem)
+        state["subs"] = subs
 
-        # ── 2. Fill table & header
         tbl.delete(*tbl.get_children())
         for s in subs:
-            tbl.insert("", "end",
-                       values=(s["subject"], s["grade"], f"{s['gpa_weight']:.1f}"))
-        summary.config(text=f"GPA {gpa:.2f}   |   Grade {grade_from_gpa(gpa)}")
+            tbl.insert("", "end", values=(s["subject"], s["grade"], f"{s['gpa_weight']:.1f}"))
+        summary.config(text=f"GPA {gpa:.2f} | Grade {grade_from_gpa(gpa)}")
 
-        # ── 3. Composite dashboard (6 charts) ---------------------------
         for w in chart_box.winfo_children():
             w.destroy()
-
         img_path, best_subj, weak_subj = make_composite(subs, [], sem, user[0])
-
-        # scale to max‑width 900 px (keeps aspect ratio)
-        from PIL import Image
-        dash_w = min(1000, root.winfo_width()-80) or 100
-        chart_img = Image.open(img_path)
-        ratio = dash_w / chart_img.width
-        chart_img = chart_img.resize((int(chart_img.width*ratio),
-                                    int(chart_img.height*ratio)),
-                                    Image.LANCZOS)
+        from PIL import Image as PILImage
+        dash_w = min(1000, root.winfo_width() - 80) or 100
+        chart_img = PILImage.open(img_path)
+        chart_img = chart_img.resize((int(chart_img.width * dash_w / chart_img.width),
+                                      int(chart_img.height * dash_w / chart_img.width)), PILImage.LANCZOS)
         ph = ImageTk.PhotoImage(chart_img)
-
-        # labels + image
-        tk.Label(chart_box, text=f"Strongest: {best_subj}",
-                font=(FONT_FAMILY, 12, "bold"),
-                fg="green", bg=BACKGROUND_COLOR).pack()
-        tk.Label(chart_box, text=f"Weakest : {weak_subj}",
-                font=(FONT_FAMILY, 12, "bold"),
-                fg="red",   bg=BACKGROUND_COLOR).pack(pady=(0,4))
+        tk.Label(chart_box, text=f"Strongest: {best_subj}", font=(FONT_FAMILY, 12, "bold"),
+                 fg="green", bg=BACKGROUND_COLOR).pack()
+        tk.Label(chart_box, text=f"Weakest : {weak_subj}", font=(FONT_FAMILY, 12, "bold"),
+                 fg="red", bg=BACKGROUND_COLOR).pack(pady=(0, 4))
         tk.Label(chart_box, image=ph, bg=BACKGROUND_COLOR).pack()
-        chart_box.image = ph                    # keep reference
+        chart_box.image = ph
 
-
-        # ── 4. Study‑planner refresh -----------------------------------
         _clear(p_frame)
-        plan = load_saved_plan() or generate_weekly_plan(subs)
-        tk.Label(p_frame,
-                 text="7‑Day Smart Study Planner",
-                 font=(FONT_FAMILY, 18, "bold"),
+        # Try user‑aware planner first; fall back to old signature
+        try:
+            plan = load_saved_plan(user[0], sem)
+        except TypeError:
+            plan = load_saved_plan()
+        if not plan:
+            plan = generate_weekly_plan(subs)
+        tk.Label(p_frame, text="7‑Day Smart Study Planner", font=(FONT_FAMILY, 18, "bold"),
                  fg=PRIMARY_COLOR, bg=BACKGROUND_COLOR).pack(pady=15)
-
         for day, tasks in plan.items():
-            card = tk.Frame(p_frame, bg="white", bd=2,
-                            relief="ridge", padx=12, pady=8)
+            card = tk.Frame(p_frame, bg="white", bd=2, relief="ridge", padx=12, pady=8)
             card.pack(fill="x", padx=25, pady=6)
-
-            tk.Label(card, text=f"Day {day}",
-                     font=(FONT_FAMILY, 14, "bold"), bg="white").pack(anchor="w")
-
+            tk.Label(card, text=f"Day {day}", font=(FONT_FAMILY, 14, "bold"), bg="white").pack(anchor="w")
             for t in tasks:
-                tk.Label(card, text=f"📘 {t['subject']}",
-                         font=(FONT_FAMILY, 12, "bold"), bg="white").pack(anchor="w")
-                tk.Label(card, text=f" • Topic : {t['topic']}", bg="white"
-                         ).pack(anchor="w", padx=20)
-                tk.Label(card, text=f" • Tip   : {t['tip']}",  bg="white",
-                         wraplength=750, justify="left").pack(anchor="w", padx=20)
+                tk.Label(card, text=f"📘 {t['subject']}", font=(FONT_FAMILY, 12, "bold"), bg="white").pack(anchor="w")
+                tk.Label(card, text=f" • Topic : {t['topic']}", bg="white").pack(anchor="w", padx=20)
+                tk.Label(card, text=f" • Tip   : {t['tip']}", bg="white", wraplength=750, justify="left").pack(anchor="w", padx=20)
                 for vid in t["videos"]:
-                    link = tk.Label(card, text="🔗 "+vid["title"], fg="#15559a",
-                                    cursor="hand2", bg="white", wraplength=730)
+                    link = tk.Label(card, text="🔗 " + vid["title"], fg="#15559a", cursor="hand2",
+                                    bg="white", wraplength=730)
                     link.pack(anchor="w", padx=40)
-                    link.bind("<Button-1>", lambda e,u=vid["url"]: open_file(u))
+                    link.bind("<Button-1>", lambda e, u=vid["url"]: open_file(u))
 
-        # career & motivation tabs
         build_career_tab(career_tab, subs)
         build_motivation_tab(motiv_tab, subs, gpa)
-
 
     if os.path.exists(tmp_xlsx):
         process_from_xlsx(tmp_xlsx)
@@ -457,22 +404,20 @@ def show_dashboard(root, user, is_new=False):
             subs = []
             for r in db_rows:
                 subs.append({
-                    "subject": r[1],
-                    "theory": r[2], "theory_max": 80,
+                    "subject": r[1], "theory": r[2], "theory_max": 80,
                     "practical": r[4], "practical_max": 20,
-                    "sla": 0, "sla_max": 0,
-                    "credits": r[6],
-                    "total": r[7],
-                    "grade": r[8],
-                    "gpa_weight": r[9]
+                    "sla": 0, "sla_max": 0, "credits": r[6],
+                    "total": r[7], "grade": r[8], "gpa_weight": r[9]
                 })
             _, gpa = calculate_gpa_and_grades(subs)
             save_result(user[0], subs, sem)
+            state["subs"] = subs
             process_from_xlsx(tmp_xlsx if os.path.exists(tmp_xlsx) else xlsx_path_placeholder())
         else:
             messagebox.showinfo("Note", "Upload your marks PDF/XLSX to get started.")
 
     notify_pending_tasks()
+
 
 def xlsx_path_placeholder():
     return os.path.join(tempfile.gettempdir(), "empty.xlsx")

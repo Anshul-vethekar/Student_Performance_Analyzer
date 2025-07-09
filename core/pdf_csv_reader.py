@@ -25,104 +25,80 @@ def convert_pdf_to_xlsx(pdf_path: str) -> str:
 
 
 # ------------- XLSX Parsing -------------------
-
 def parse_xlsx_to_subjects(xlsx_path: str):
-    import openpyxl
-    wb = openpyxl.load_workbook(xlsx_path)
+    """
+    Works with the 14‑column ConvertAPI sheet:
+        0  Subject
+        1  FA‑TH MAX   2  FA‑TH OBT
+        3  SA‑TH MAX   4  SA‑TH OBT
+        5  TOTAL MAX   6  TOTAL OBT
+        7  FA‑PR MAX   8  FA‑PR OBT
+        9  SA‑PR MAX  10  SA‑PR OBT
+       11  SO  MAX   12  SO  OBT
+       13  Credits
+    """
+    wb    = openpyxl.load_workbook(xlsx_path, data_only=True)
     sheet = wb.active
 
-    subjects = []
-    wrapped = None
-    stop_after_uiux = False
+    subjects, wrapped = [], None
+    stop_after_uiux   = False
 
     for idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
         if not any(row):
             continue
 
-        col0 = str(row[0]).strip() if row[0] else ""
-        row_text = " ".join([str(c).lower() for c in row if isinstance(c, str)])
+        first = str(row[0]).strip() if row[0] else ""
 
-        print(f"\n[ROW {idx}] RAW: {row}")
-
-        if "title" in col0.lower() or "subject" in col0.lower():
-            print(f"[SKIP] Skipping header row: {col0}")
+        # Skip header/meta rows
+        if any(k in first.lower() for k in ("title", "subject", "theory")):
             continue
-        if "date" in row_text or "marksheet" in row_text or "result declared" in row_text:
-            print(f"[SKIP] Skipping meta row: {row_text}")
+        if "marksheet" in first.lower() or "date" in first.lower():
             continue
 
-        # STOP parsing if UI/UX DESIGN has already been processed
         if stop_after_uiux:
-            print(f"[STOP] Skipping after UI/UX DESIGN row.")
             break
 
-        has_nums = any(str(c).isdigit() for c in row[1:])
-        if col0 and not has_nums:
-            wrapped = f"{(wrapped or '')} {col0}".strip()
-            print(f"[WRAP] Appending wrapped subject: {wrapped}")
+        nums_present = any(isinstance(c, (int, float)) for c in row[1:])
+        if first and not nums_present:
+            wrapped = f"{(wrapped or '')} {first}".strip()
             continue
 
-        if has_nums:
-            name = wrapped or col0
-            wrapped = None
+        if nums_present:
+            name, wrapped = (wrapped or "") + " " + first if wrapped else first, None
+
+            g = lambda v: int(float(v)) if isinstance(v, (int, float)) else 0
 
             try:
-                th_max = _i(row[4])
-                th_obt = _i(row[5])
-                sa_th_max = _i(row[6])
-                sa_th_obt = _i(row[7])
-                theory_max = th_max + sa_th_max
-                theory_obt = th_obt + sa_th_obt
-
-                pr1_max = _i(row[12])
-                pr1_obt = _i(row[13])
-                pr2_max = _i(row[14])
-                pr2_obt = _i(row[16])
-                practical_max = pr1_max + pr2_max
-                practical_obt = pr1_obt + pr2_obt
-
-                sla_max = _i(row[17])
-                sla_obt = _i(row[19])
-
-                credit = _i(row[20])
-                total = theory_obt + practical_obt + sla_obt
-                max_total = theory_max + practical_max + sla_max
-
-                print(f"[PARSE] {name} | TH: {theory_obt}/{theory_max}, PR: {practical_obt}/{practical_max}, SLA: {sla_obt}/{sla_max}, CR: {credit}")
+                theory_max    = g(row[1]) + g(row[3])
+                theory_obt    = g(row[2]) + g(row[4])
+                practical_max = g(row[7]) + g(row[9])
+                practical_obt = g(row[8]) + g(row[10])
+                sla_max       = g(row[11])
+                sla_obt       = g(row[12])
+                credit        = g(row[13])
+                total_obt     = g(row[6])
+                total_max     = g(row[5])
 
                 subjects.append({
-                    "subject"       : _clean(name),
-                    "theory"        : theory_obt,  "theory_max": theory_max,
-                    "practical"     : practical_obt, "practical_max": practical_max,
-                    "sla"           : sla_obt,     "sla_max": sla_max,
+                    "subject"       : _clean(name.strip()),
+                    "theory"        : theory_obt,   "theory_max"   : theory_max,
+                    "practical"     : practical_obt,"practical_max": practical_max,
+                    "sla"           : sla_obt,      "sla_max"      : sla_max,
                     "credits"       : credit,
-                    "total"         : total,
-                    "max_total"     : max_total,
-                    "grade"         : "-",
-                    "gpa_weight"    : 0.0
+                    "total"         : total_obt,    "max_total"    : total_max,
+                    "grade"         : "-",          "gpa_weight"   : 0.0,
                 })
 
-                # Stop parsing right after UI/UX DESIGN
                 if "ux design" in name.lower():
-                    print(f"[TRIGGER] UI/UX DESIGN found, ending parsing after this.")
                     stop_after_uiux = True
 
-            except Exception as e:
-                print(f"[WARNING] Failed to parse row: {row} | Error: {e}")
+            except Exception as exc:
+                print(f"[WARN] Row {idx} parse fail: {exc}")
 
     if not subjects:
-        raise ValueError("No subjects parsed – check XLSX format.")
+        raise ValueError("No subjects parsed – check XLSX layout again.")
 
-    # Extract overall percentage (optional fallback)
-    pct_vals = [
-        float(c) for r in sheet.iter_rows(values_only=True)
-        for c in r if isinstance(c, (int, float)) and 40 <= c <= 100
-    ]
-    overall_pct = max(pct_vals) if pct_vals else 0.0
-
-    return subjects, "Semester", overall_pct
-
-
+    return subjects, "Semester", 0.0  # overall % not used elsewhere
 
 def _i(val):
     try:
